@@ -1,106 +1,169 @@
-#include "ES_Configure.h"
-#include "ES_Framework.h"
-#include "ES_DeferRecall.h"
-#include "ES_Port.h"
-#include "terminal.h"
-#include "dbprintf.h"
-#include "../ProjectHeaders/LEDService.h"
-#include "../ProjectHeaders/DM_Display.h"
-#include <stdio.h>
+#include <xc.h>
+#include <stdint.h>
 #include <stdbool.h>
 
+#include "ES_Configure.h"
+#include "ES_Framework.h"
+#include "LEDService.h"
+#include "ShiftRegister.h"
 
-// Module-level variable to store the service priority
+#define NUM_GAME_LEDS       6u
+#define ALL_LEDS_MASK      0x3Fu
+
+// CP0 increments at SYSCLK / 2. These constants assume 40 MHz SYSCLK.
+#define CP0_TICKS_PER_MS     20000u
+#define FLASH_INTERVAL_TICKS (250u * CP0_TICKS_PER_MS)
+
 static uint8_t MyPriority;
+static uint8_t LitLEDCount = 0u;
+static bool LEDsFlashing = false;
+static bool FlashState = false;
+static uint32_t LastFlashTime = 0u;
+static uint32_t FlashStartTime = 0u;
+static uint32_t FlashDurationTicks = 0u;  // 0 = keep flashing
 
-bool InitLEDService(uint8_t Priority)
+static void UpdateLEDOutputs(void)
 {
-    ES_Event_t ThisEvent;
-    MyPriority = Priority;
-    ThisEvent.EventType = ES_INIT;
-    ThisEvent.EventParam = 0;
-    
-    return ES_PostToService(MyPriority, ThisEvent);
+    // Counts 0..6 become masks 0x00,0x01,0x03,...,0x3F.
+    uint8_t pattern = (uint8_t)((1u << LitLEDCount) - 1u);
+    WriteShiftRegister(pattern);
 }
 
-ES_Event_t RunLEDService(ES_Event_t ThisEvent)
+void LEDService_SetLitCount(uint8_t count)
 {
-    // Framework requires returning ES_NO_EVENT to avoid crashing the event loop
-    ES_Event_t ReturnEvent = {ES_NO_EVENT, 0};
-    
-    switch (ThisEvent.EventType)
+    if (count > NUM_GAME_LEDS)
     {
-        case ES_INIT:
-            if (DM_TakeInitDisplayStep() == false)
-            {
-                ES_PostToService(MyPriority, ThisEvent); 
-            }
-            break;
-        case ES_NEW_KEY:
-            DM_ScrollDisplayBuffer(4);
-            DM_AddChar2DisplayBuffer(ThisEvent.EventParam);
-            if (DM_TakeDisplayUpdateStep() == false) 
-            {
-                ES_Event_t UpdateStep;
-                UpdateStep.EventType = ES_Update_Step;
-                UpdateStep.EventParam = 0;
-                ES_PostToService(MyPriority, UpdateStep); 
-            } else {
-                ES_Event_t UpdateEvent;
-                UpdateEvent.EventType = ES_Update_Complete;
-                UpdateEvent.EventParam = 0;
-                ES_PostToService(MyPriority, UpdateEvent);
-            }
-            break;
-        case ES_Update_Step:
-            if (DM_TakeDisplayUpdateStep() == false) 
-            {
-                ES_PostToService(MyPriority, ThisEvent); 
-            } else {
-                ES_Event_t UpdateEvent;
-                UpdateEvent.EventType = ES_Update_Complete;
-                UpdateEvent.EventParam = 0;
-                ES_PostToService(MyPriority, UpdateEvent);
-            }
-            break;
-            
-            
-            
-        case ES_Update_Complete:
-            DB_printf("\rUpdate Complete, display HAL ready to update%d\r\n", MyPriority);
-            break;
+        count = NUM_GAME_LEDS;
     }
-    
-    return ReturnEvent;
+
+    LEDsFlashing = false;
+    LitLEDCount = count;
+    UpdateLEDOutputs();
 }
 
-bool PostLEDService(ES_Event_t ThisEvent)
+void LEDService_ShowCutProgress(uint16_t completedCuts,
+                                uint16_t requiredCuts)
 {
-  return ES_PostToService(MyPriority, ThisEvent);
-}
+    if (requiredCuts == 0u)
+    {
+        LEDService_SetLitCount(0u);
+        return;
+    }
 
-void DecreaseLitLEDs(void)
-{
-    // TODO: Reduce illuminated LED count
-}
+    if (completedCuts > requiredCuts)
+    {
+        completedCuts = requiredCuts;
+    }
 
-void FlashAllLEDs(void)
-{
-    // TODO: Start LED flashing pattern
+    uint32_t remainingCuts = (uint32_t)(requiredCuts - completedCuts);
+
+    // Scale remaining chops to six LEDs, rounding UP.
+    // With 8 required cuts: 0=>6 LEDs, 2=>5, 4=>3, 6=>2, 8=>0.
+    uint8_t litCount = (uint8_t)(
+        (remainingCuts * NUM_GAME_LEDS + requiredCuts - 1u)
+        / requiredCuts);
+
+    LEDService_SetLitCount(litCount);
 }
 
 void TurnOnAllLEDs(void)
 {
-    // TODO: Illuminate all six LEDs
+    LEDService_SetLitCount(NUM_GAME_LEDS);
+}
+
+void DecreaseLitLEDs(void)
+{
+    if (LitLEDCount > 0u)
+    {
+        LEDService_SetLitCount((uint8_t)(LitLEDCount - 1u));
+    }
+    else
+    {
+        LEDService_SetLitCount(0u);
+    }
+}
+
+static void StartFlashing(uint32_t durationTicks)
+{
+    LEDsFlashing = true;
+    FlashState = true;
+    FlashStartTime = _CP0_GET_COUNT();
+    LastFlashTime = FlashStartTime;
+    FlashDurationTicks = durationTicks;
+    WriteShiftRegister(ALL_LEDS_MASK);
+}
+
+void FlashAllLEDs(void)
+{
+    // Preserve the original behavior: indefinite until another LED command.
+    if (!LEDsFlashing)
+    {
+        StartFlashing(0u);
+    }
+}
+
+void LEDService_FlashForMs(uint16_t durationMs)
+{
+    if (durationMs == 0u)
+    {
+        return;
+    }
+
+    // Saved LitLEDCount will be restored when the flash expires.
+    StartFlashing((uint32_t)durationMs * CP0_TICKS_PER_MS);
+}
+
+void LEDService_Update(void)
+{
+    if (!LEDsFlashing)
+    {
+        return;
+    }
+
+    uint32_t now = _CP0_GET_COUNT();
+
+    if ((FlashDurationTicks != 0u) &&
+        ((uint32_t)(now - FlashStartTime) >= FlashDurationTicks))
+    {
+        LEDsFlashing = false;
+        UpdateLEDOutputs();   // restore saved LED bar
+        return;
+    }
+
+    if ((uint32_t)(now - LastFlashTime) >= FLASH_INTERVAL_TICKS)
+    {
+        LastFlashTime = now;
+        FlashState = !FlashState;
+        WriteShiftRegister(FlashState ? ALL_LEDS_MASK : 0x00u);
+    }
 }
 
 void SetLEDsPulsing(void)
 {
-    // TODO: Start idle pulsing animation
+    // Not implemented: OE is wired LOW, so no hardware brightness PWM yet.
 }
 
 void SetLEDBrightness(uint16_t potValue)
 {
-    // TODO: Adjust LED brightness
     (void)potValue;
+    // Not implemented: requires an LED brightness control strategy.
+}
+
+bool InitLEDService(uint8_t Priority)
+{
+    MyPriority = Priority;
+    ES_Event_t event = {ES_INIT, 0};
+    return ES_PostToService(MyPriority, event);
+}
+
+ES_Event_t RunLEDService(ES_Event_t ThisEvent)
+{
+    (void)ThisEvent;
+    ES_Event_t returnEvent = {ES_NO_EVENT, 0};
+    return returnEvent;
+}
+
+bool PostLEDService(ES_Event_t ThisEvent)
+{
+    return ES_PostToService(MyPriority, ThisEvent);
 }

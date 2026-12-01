@@ -1,141 +1,245 @@
-#include "ES_Configure.h"
-#include "ES_Framework.h"
-#include "ES_DeferRecall.h"
-#include "ES_Port.h"
-#include "terminal.h"
-#include "dbprintf.h"
-#include "../ProjectHeaders/DeadmanHandling.h"
-#include "../ProjectHeaders/DM_Display.h"
-#include <stdio.h>
+#include <stdint.h>
 #include <stdbool.h>
 
-#include "SetupService.h"
+#include "ES_Configure.h"
+#include "ES_Framework.h"
 #include "PlayService.h"
+#include "SetupService.h"
+#include "DeadmanHandling.h"
+#include "TREATService.h"
 #include "AudioService.h"
+#include "LEDService.h"
+#include "ServoControl.h"
+#include "EventCheckers.h"
+#include "SerialUART.h"
 
-// Hardware
-#include <xc.h>
-#include "PWM_PIC32.h"
+#define ARM_START_POSITION 100u
+#define ARM_END_POSITION   0u
+#define ARM_UPDATE_MS      50u
 
-// Module-level variable to store the service priority
 static uint8_t MyPriority;
-// Static variables to maintain state
-static bool isPlaying = true;
+static bool isPlaying = false;
+static bool handleHeld = false;
 static bool highEnough = false;
-static uint16_t chopCounter = 0;
-static uint16_t treatCount = 0;
-static uint16_t cutThreshold = 5; // placeholder
+static uint16_t chopCounter = 0u;
+static uint16_t treatCount = 0u;
+static uint16_t cutThreshold = 20u;
+static uint32_t armElapsedMs = 0u;
+static uint8_t armPosition = ARM_END_POSITION;
+
+static void StartTimerArm(void);
+static void UpdateTimerArm(void);
+static void StopTimerArm(void);
+static void EndGame(void);
+
+static void PostAudioCue(ES_EventType_t cue)
+{
+    ES_Event_t event = {cue, 0u};
+    PostAudioService(event);
+}
 
 bool InitPlayService(uint8_t Priority)
 {
-    ES_Event_t ThisEvent;
     MyPriority = Priority;
-    ThisEvent.EventType = ES_INIT;
-    ThisEvent.EventParam = 0;
-    
-    return ES_PostToService(MyPriority, ThisEvent);
+    ES_Event_t initEvent = {ES_INIT, 0u};
+    return ES_PostToService(MyPriority, initEvent);
 }
 
 ES_Event_t RunPlayService(ES_Event_t ThisEvent)
 {
-    // Framework requires returning ES_NO_EVENT to avoid crashing the event loop
-    ES_Event_t ReturnEvent = {ES_NO_EVENT, 0};
-    
+    ES_Event_t returnEvent = {ES_NO_EVENT, 0u};
+
     switch (ThisEvent.EventType)
     {
-        case ES_PLAY:
-            isPlaying = true;
+        case ES_INIT:
+        {
+            isPlaying = false;
+            handleHeld = false;
+            highEnough = false;
+            chopCounter = 0u;
+            treatCount = 0u;
             break;
+        }
+
+        case ES_PLAY:
+        {
+            isPlaying = true;
+            // Countdown only finishes if the handle stayed held.
+            handleHeld = true;
+            highEnough = IsBeamUnbroken();
+            chopCounter = 0u;
+            treatCount = 0u;
+            cutThreshold = ThisEvent.EventParam;
+            if (cutThreshold < 20u || cutThreshold > 100u)
+            {
+                cutThreshold = 20u;
+            }
+
+            LEDService_ShowCutProgress(0u, cutThreshold);
+            StartTimerArm();
+            // SetupService owns starting PLAY_TIMER.
+            break;
+        }
+
+        case ES_NOT_PLAYING:
+        {
+            isPlaying = false;
+            handleHeld = false;
+            highEnough = false;
+            ES_Timer_StopTimer(PLAY_TIMER);
+            StopTimerArm();
+            break;
+        }
+
+        case ES_HANDLE_TOUCH:
+        {
+            if (isPlaying)
+            {
+                handleHeld = true;
+                highEnough = IsBeamUnbroken();
+            }
+            break;
+        }
+
+        case ES_HANDLE_RELEASE:
+        {
+            handleHeld = false;
+            highEnough = false;
+            break;
+        }
 
         case ES_BEAM_UNBROKEN:
-            if (isPlaying == true)
+        {
+            if (isPlaying && handleHeld)
             {
                 highEnough = true;
             }
             break;
+        }
 
         case ES_CHOP:
-            if (isPlaying == true)
+        {
+            if (!isPlaying || !handleHeld)
             {
-                if (highEnough == true)
-                {
-                    if (chopCounter < cutThreshold)
-                    {
-                        chopCounter++;
-                        //DecreaseLitLEDs(); // LED buffer -1 lit LED
-                        
-                        // Post chop audio cue to audio service
-                        ES_Event_t AudioEvent;
-                        AudioEvent.EventType = ES_AUDIO_CHOP;
-                        AudioEvent.EventParam = 0;
-                        PostAudioService(AudioEvent);
-                    }
-                    else
-                    {
-                        chopCounter = 0;
-                        treatCount++;
-                        
-                        //FlashAllLEDs();
-                        //TurnOnAllLEDs();
-                        
-                        // Post finishedOne audio cue to audio service
-                        ES_Event_t AudioEvent;
-                        AudioEvent.EventType = ES_PLAY_FINISHED_AUDIO; //need to update when we update different audio cues
-                        AudioEvent.EventParam = 0;
-                        PostAudioService(AudioEvent);
-                    }
-                    // Reset highEnough for the next chop
-                    highEnough = false;
-                }
-                else
-                {
-                    // Post womp womp audio cue to audio service
-                    ES_Event_t AudioEvent;
-                        AudioEvent.EventType = ES_AUDIO_CHOP; //ES_AUDIO_NOT_HIGH_ENOUGH need to update with actual audio cue
-                        AudioEvent.EventParam = 0;
-                        PostAudioService(AudioEvent);
-                }
+                break;
+            }
+
+            if (!highEnough)
+            {
+                PostAudioCue(ES_AUDIO_NOT_HIGH_ENOUGH);
+                break;
+            }
+
+            ++chopCounter;
+            highEnough = false;
+
+            if (chopCounter >= cutThreshold)
+            {
+                ++treatCount;
+                chopCounter = 0u;
+                LEDService_ShowCutProgress(0u, cutThreshold);
+                LEDService_FlashForMs(1000u);
+                PostAudioCue(ES_PLAY_FINISHED_AUDIO);
+            }
+            else
+            {
+                LEDService_ShowCutProgress(chopCounter, cutThreshold);
+                PostAudioCue(ES_AUDIO_CHOP);
             }
             break;
+        }
 
         case ES_TIMEOUT:
-            if (ThisEvent.EventParam == PLAY_TIMER)
+        {
+            if (ThisEvent.EventParam == TIMER_ARM_TIMER)
             {
-                if (isPlaying == true)
-                {
-                    isPlaying = false; // Exit play state
-                    //FlashAllLEDs();
-                    
-                    // Post TREAT counter to treat service
-                    ES_Event_t TreatEvent;
-                    TreatEvent.EventType = ES_DISPENSE_TREATS;
-                    TreatEvent.EventParam = treatCount; // Pass the counter via EventParam
-                    ES_PostToService(TREAT_SERVICE_PRIORITY, TreatEvent);
-                    
-                    // Post end game audio cue to audio service
-                    ES_Event_t AudioEvent;
-                    AudioEvent.EventType = ES_AUDIO_ENDGAME;
-                    AudioEvent.EventParam = 0;
-                    ES_PostToService(AUDIO_SERVICE_PRIORITY, AudioEvent);
-                    
-                    // Post reset event to run setup service
-                    ES_Event_t ResetEvent;
-                    ResetEvent.EventType = ES_RESET;
-                    ResetEvent.EventParam = 0;
-                    PostSetupService(ResetEvent);
-                }
+                UpdateTimerArm();
+            }
+            else if (ThisEvent.EventParam == PLAY_TIMER && isPlaying)
+            {
+                EndGame();
             }
             break;
-        // case ES_DISPENSE_TREATS:
-        //     for (size_t i = 0; i < ThisEvent.EventParam; i++) {
-        //         MoveTreatServo();
-        //     }
-        //     break;
+        }
+
+        default:
+            break;
     }
-    return ReturnEvent;
+
+    return returnEvent;
+}
+
+static void EndGame(void)
+{
+    isPlaying = false;
+    handleHeld = false;
+    highEnough = false;
+    StopTimerArm();
+
+    ES_Event_t disarm = {ES_NOT_PLAYING, 0u};
+    PostDeadmanHandling(disarm);
+
+    PostAudioCue(ES_AUDIO_ENDGAME);
+
+    // IMPORTANT: No immediate ES_RESET here. TREATService will post ES_RESET
+    // after the final treat is dispensed (or immediately if treatCount is 0).
+    
+    
+    ES_Event_t dispense = {ES_DISPENSE_TREATS, treatCount};
+    if (!PostTREATService(dispense))
+    {
+        // Avoid a permanently stuck end-of-game state if the treat queue
+        // is unexpectedly full. No treats are actuated in this fallback.
+        ES_Event_t reset = {ES_RESET, 0u};
+        PostSetupService(reset);
+    }
+}
+
+static void StartTimerArm(void)
+{
+    armElapsedMs = 0u;
+    armPosition = ARM_START_POSITION;
+    MoveTimerArmServo(armPosition);
+    ES_Timer_InitTimer(TIMER_ARM_TIMER, ARM_UPDATE_MS);
+}
+
+static void UpdateTimerArm(void)
+{
+    if (!isPlaying)
+    {
+        return;
+    }
+
+    armElapsedMs += ARM_UPDATE_MS;
+    if (armElapsedMs > PLAY_DURATION_MS)
+    {
+        armElapsedMs = PLAY_DURATION_MS;
+    }
+
+    uint8_t nextPosition = (uint8_t)(ARM_START_POSITION -
+        ((armElapsedMs * (ARM_START_POSITION - ARM_END_POSITION)) /
+         PLAY_DURATION_MS));
+
+    if (nextPosition != armPosition)
+    {
+        armPosition = nextPosition;
+        MoveTimerArmServo(armPosition);
+    }
+
+    if (armElapsedMs < PLAY_DURATION_MS)
+    {
+        ES_Timer_InitTimer(TIMER_ARM_TIMER, ARM_UPDATE_MS);
+    }
+}
+
+static void StopTimerArm(void)
+{
+    ES_Timer_StopTimer(TIMER_ARM_TIMER);
+    armPosition = ARM_END_POSITION;
+    MoveTimerArmServo(armPosition);
 }
 
 bool PostPlayService(ES_Event_t ThisEvent)
 {
-  return ES_PostToService(MyPriority, ThisEvent);
+    return ES_PostToService(MyPriority, ThisEvent);
 }

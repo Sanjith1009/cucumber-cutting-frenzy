@@ -51,7 +51,7 @@
 // the name of the run function
 #define SERV_0_RUN RunDeadmanHandling
 // How big should this services Queue be?
-#define SERV_0_QUEUE_SIZE 3
+#define SERV_0_QUEUE_SIZE 6
 
 
 /****************************************************************************/
@@ -68,7 +68,7 @@
 // the name of the run function
 #define SERV_1_RUN RunPlayService
 // How big should this services Queue be?
-#define SERV_1_QUEUE_SIZE 5
+#define SERV_1_QUEUE_SIZE 10
 #endif
 
 /****************************************************************************/
@@ -107,7 +107,7 @@
 // the name of the run function
 #define SERV_4_RUN RunTREATService
 // How big should this services Queue be?
-#define SERV_4_QUEUE_SIZE 1
+#define SERV_4_QUEUE_SIZE 5
 #endif
 
 /****************************************************************************/
@@ -275,6 +275,8 @@ typedef enum
   ES_PLAY,
   ES_BEAM_UNBROKEN,
   ES_CHOP,
+  ES_TREAT,
+  ES_NOT_PLAYING,
 
   // LED events
   ES_Update_Step,
@@ -286,6 +288,8 @@ typedef enum
   ES_AUDIO_CHOP,
   ES_AUDIO_NOT_HIGH_ENOUGH,
   ES_AUDIO_ENDGAME,
+  ES_AUDIO_DIFFICULTY,
+  ES_AUDIO_STOP,
 
   // Other things not mentioned yet
   ES_HANDLE_TOUCHED,
@@ -328,7 +332,7 @@ typedef enum
 
 /****************************************************************************/
 // This is the list of event checking functions
-#define EVENT_CHECK_LIST Check4Keystroke, Check4ChopButton, PotentiometerRead
+#define EVENT_CHECK_LIST Check4Keystroke, Check4LimitSwitch, Check4ChopButton, PotentiometerRead, CheckLEDAnimation, Check4BeamUnbroken, Check4CapacitiveHandle
 
 /****************************************************************************/
 // These are the definitions for the post functions to be executed when the
@@ -347,8 +351,8 @@ typedef enum
 #define TIMER7_RESP_FUNC TIMER_UNUSED
 #define TIMER8_RESP_FUNC TIMER_UNUSED
 #define TIMER9_RESP_FUNC TIMER_UNUSED
-#define TIMER10_RESP_FUNC TIMER_UNUSED
-#define TIMER11_RESP_FUNC TIMER_UNUSED
+#define TIMER10_RESP_FUNC PostTREATService
+#define TIMER11_RESP_FUNC PostPlayService
 #define TIMER12_RESP_FUNC PostSetupService
 #define TIMER13_RESP_FUNC PostSetupService
 #define TIMER14_RESP_FUNC PostPlayService
@@ -366,6 +370,8 @@ typedef enum
 #define SELECT_TIMER 13
 #define COUNTDOWN_TIMER 12
 #define AUDIO_TIMER 2
+#define TIMER_ARM_TIMER 11
+#define TREAT_TIMER 10
 
 #endif /* ES_CONFIGURE_H */
 

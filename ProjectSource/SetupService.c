@@ -1,144 +1,212 @@
-#include "ES_Configure.h"
-#include "ES_Framework.h"
-#include "ES_DeferRecall.h"
-#include "ES_Port.h"
-#include "terminal.h"
-#include "dbprintf.h"
-#include "../ProjectHeaders/SetupService.h"
-#include "../ProjectHeaders/DM_Display.h"
-#include <stdio.h>
+#include <stdint.h>
 #include <stdbool.h>
 
+#include "ES_Configure.h"
+#include "ES_Framework.h"
+#include "SetupService.h"
 #include "PlayService.h"
+#include "DeadmanHandling.h"
+#include "TREATService.h"
+#include "AudioService.h"
 #include "Potentiometer.h"
 #include "ServoControl.h"
 #include "LEDService.h"
-#include "PIC32_AD_Lib.h"
-#include "AudioService.h"
+#include "SerialUART.h"
 
-// Module-level variable to store the service priority
+#define COUNTDOWN_DURATION_MS 3000u
+#define TIMER_ARM_PARK_POS    10u
+
+typedef enum
+{
+    SETUP_SELECTING,
+    SETUP_COUNTING_DOWN,
+    SETUP_IN_GAME
+} SetupPhase_t;
+
 static uint8_t MyPriority;
-static uint16_t chopCount = 0;
-static uint16_t treatCount = 0;
-static bool highEnough = false;
-static uint16_t cutThreshold = 0;
-static uint8_t difficultyLED = 0;
+static SetupPhase_t SetupPhase = SETUP_SELECTING;
+static uint8_t difficultyLED = 1u;
+static uint16_t cutThreshold = 20u;
 
-void MoveTimerArmServo(uint8_t position);
-uint16_t CalculateDifficulty(uint16_t potValue);
+static uint8_t PotToDifficultyLevel(uint16_t adc)
+{
+    if (adc > 1023u)
+    {
+        adc = 1023u;
+    }
+    return 1u + (uint8_t)(((uint32_t)adc * 5u) / 1024u);
+}
+
+
+static uint16_t CalculateDifficulty(uint16_t level)
+{
+    // 20 chops per treat per level: level 1 = 20 ... level 5 = 100
+    if (level < 1u)
+    {
+        level = 1u;
+    }
+
+    if (level > 5u)
+    {
+        level = 5u;
+    }
+
+    return 20u * level;
+}
+
+
+static void SetDifficulty(uint8_t level)
+{
+    if (level < 1u || level > 5u)
+    {
+        return;
+    }
+    difficultyLED = level;
+    cutThreshold = CalculateDifficulty(level);
+    LEDService_SetLitCount(level);
+}
+
+static void EnterSelection(void)
+{
+    ES_Timer_StopTimer(COUNTDOWN_TIMER);
+    ES_Timer_StopTimer(PLAY_TIMER);
+
+    // Disarm any gameplay and cancel dispensing on external reset.
+    ES_Event_t stop = {ES_NOT_PLAYING, 0u};
+    PostPlayService(stop);
+    PostDeadmanHandling(stop);
+
+    ES_Event_t cancelTreats = {ES_RESET, 0u};
+    PostTREATService(cancelTreats);
+
+    SetupPhase = SETUP_SELECTING;
+    MoveTimerArmServo(TIMER_ARM_PARK_POS);
+
+    SetDifficulty(PotToDifficultyLevel(ReadPotentiometer()));
+}
+
+static void StartCountdown(void)
+{
+    if (SetupPhase != SETUP_SELECTING)
+    {
+        return;
+    }
+
+    SetupPhase = SETUP_COUNTING_DOWN;
+
+    ES_Event_t sound = {ES_AUDIO_321GO, 0u};
+    PostAudioService(sound);
+    ES_Timer_InitTimer(COUNTDOWN_TIMER, COUNTDOWN_DURATION_MS);
+}
+
+static void StartGameplay(void)
+{
+    if (SetupPhase != SETUP_COUNTING_DOWN)
+    {
+        return;
+    }
+    SetupPhase = SETUP_IN_GAME;
+
+    ES_Timer_InitTimer(PLAY_TIMER, PLAY_DURATION_MS);
+
+    ES_Event_t play = {ES_PLAY, cutThreshold};
+    PostPlayService(play);
+    ES_Event_t armDeadman = {ES_PLAY, 0u};
+    PostDeadmanHandling(armDeadman);
+}
 
 bool InitSetupService(uint8_t Priority)
 {
-    ES_Event_t ThisEvent;
     MyPriority = Priority;
-    ThisEvent.EventType = ES_INIT;
-    ThisEvent.EventParam = 0;
-    
-    return ES_PostToService(MyPriority, ThisEvent);
+    ES_Event_t initEvent = {ES_INIT, 0u};
+    return ES_PostToService(MyPriority, initEvent);
 }
 
 ES_Event_t RunSetupService(ES_Event_t ThisEvent)
 {
-    // Framework requires returning ES_NO_EVENT to avoid crashing the event loop
-    ES_Event_t ReturnEvent = {ES_NO_EVENT, 0};
-    
+    ES_Event_t returnEvent = {ES_NO_EVENT, 0u};
+
     switch (ThisEvent.EventType)
     {
-        case ES_START_BUTTON:
+        case ES_INIT:
+        {
+            MoveTreatServo(50u);
+            EnterSelection();
+            break;
+        }
+
         case ES_RESET:
-            chopCount = 0;
-            treatCount = 0;            
-            MoveTimerArmServo(0);
-                
-            // Post idle event to itself
-            ES_Event_t IdleEvent;
-            IdleEvent.EventType = ES_IDLE;
-            IdleEvent.EventParam = 0;
-            ES_PostToService(MyPriority, IdleEvent);
+        case ES_START_BUTTON:
+        {
+            EnterSelection();
             break;
+        }
 
-        case ES_IDLE:
-            SetLEDsPulsing();
-            break;
-
+        
         case ES_POTENTIOMETER:
-            // Set selectTimer to 3 seconds (3000 ms)
-            ES_Timer_InitTimer(SELECT_TIMER, 3000);
-                
-            // Set LED brightness PWM based on potentiometer
-            // Assuming the potentiometer value is passed in the event parameter
-            //SetLEDBrightness(ThisEvent.EventParam);
+        {
+            if (SetupPhase == SETUP_SELECTING)
+            {
+                uint8_t level =
+                    (uint8_t)ThisEvent.EventParam;
 
-            difficultyLED = ThisEvent.EventParam;
-            cutThreshold = CalculateDifficulty(ThisEvent.EventParam);
+                if (level >= 1u &&
+                    level <= 5u &&
+                    level != difficultyLED)
+                {
+                    // Update required chops and LEDs
+                    SetDifficulty(level);
 
-            // for testing
-            
-            ES_Event_t testAudio;
-            testAudio.EventType = ES_AUDIO_CHOP;
-            PostAudioService(testAudio);
+                    // Play difficulty-change beep
+                    ES_Event_t sound = {
+                        ES_AUDIO_DIFFICULTY, 0u
+                    };
+
+                    PostAudioService(sound);
+                }
+            }
+
             break;
+        }
+
 
         case ES_HANDLE_TOUCH:
-            // Set countdownTimer (Assuming 3 seconds / 3000 ms for a 3-2-1 countdown)
-            ES_Timer_InitTimer(COUNTDOWN_TIMER, 3000);
-                
-            // Post 3-2-1-GO event to audio service
-            ES_Event_t AudioEvent;
-            AudioEvent.EventType = ES_AUDIO_321GO;
-            AudioEvent.EventParam = 0;
-            ES_PostToService(AUDIO_SERVICE_PRIORITY, AudioEvent);
-            
-            difficultyLED = 0;
-                
-            // Reset deadmanTimer
-            ES_Timer_InitTimer(DEADMAN_TIMER, 3000);
+        {
+            StartCountdown();
             break;
+        }
+
+        case ES_HANDLE_RELEASE:
+        {
+            if (SetupPhase == SETUP_COUNTING_DOWN)
+            {   
+                ES_Timer_StopTimer(COUNTDOWN_TIMER);
+                SetupPhase = SETUP_SELECTING;
+                ES_Event_t stopAudio = {ES_AUDIO_STOP, 0u};
+                PostAudioService(stopAudio);
+            }
+            // During gameplay, DeadmanHandling manages the grace period.
+            break;
+        }
 
         case ES_TIMEOUT:
-            // (idle state or selectTimer timeout)
-            if (ThisEvent.EventParam == SELECT_TIMER)
+        {
+            if (ThisEvent.EventParam == COUNTDOWN_TIMER &&
+                SetupPhase == SETUP_COUNTING_DOWN)
             {
-                SetLEDsPulsing();
-            }
-            
-            // countdownTimer timeout (play start state)
-            else if (ThisEvent.EventParam == COUNTDOWN_TIMER)
-            {
-                // Set playTimer to 60 seconds (60000 ms)
-                ES_Timer_InitTimer(PLAY_TIMER, 60000);
-                    
-                highEnough = false;
-                    
-                // Threshold for number of cuts = read potentiometer and calculate 
-                uint16_t currentPotValue = ReadPotentiometer();
-                cutThreshold = CalculateDifficulty(currentPotValue);
-                    
-                // Move servo for timer arm to 0 position
-                MoveTimerArmServo(0);
-                    
-                // Post play event to play service
-                ES_Event_t PlayEvent;
-                PlayEvent.EventType = ES_PLAY;
-                PlayEvent.EventParam = 0;
-                PostPlayService(PlayEvent);
+                StartGameplay();
             }
             break;
+        }
+
+        default:
+            break;
     }
-    return ReturnEvent;
+
+    return returnEvent;
 }
 
 bool PostSetupService(ES_Event_t ThisEvent)
 {
-  return ES_PostToService(MyPriority, ThisEvent);
-}
-
-uint16_t CalculateDifficulty(uint16_t potValue)
-{
-    if (potValue > 1023)
-    {
-        potValue = 1023;
-    }
-
-    return 3 + ((uint32_t)potValue * 7) / 1023;
+    return ES_PostToService(MyPriority, ThisEvent);
 }
